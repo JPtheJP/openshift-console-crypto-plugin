@@ -236,6 +236,22 @@ describe('status cards', () => {
     expect(screen.getByText('Derivable')).toBeTruthy();
   });
 
+  it('FipsCard configured from a minority of nodes counts the unreadable ones out loud', () => {
+    render(
+      <FipsCard
+        summary={fipsSummary({
+          source: 'configured',
+          state: 'disabled',
+          totalNodes: 3,
+          reportingNodes: 1,
+          enabledNodes: 0,
+        })}
+      />,
+    );
+    expect(screen.getByText('FIPS mode: disabled (configured)')).toBeTruthy();
+    expect(screen.getByText(/config not readable on 2 nodes/)).toBeTruthy();
+  });
+
   it('FipsCard names nodes whose kernel flag contradicts MachineConfig', () => {
     render(
       <FipsCard

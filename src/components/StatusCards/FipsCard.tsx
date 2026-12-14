@@ -5,7 +5,8 @@
  * flag: observed), otherwise from the rendered MachineConfig
  * (configured). The card never turns missing data into "not FIPS": with
  * neither signal it says "not detected", and nodes that did not report
- * are counted out loud. Under FIPS, hybrid groups use NIST curves
+ * — or whose MachineConfig the viewer could not read — are counted out
+ * loud. Under FIPS, hybrid groups use NIST curves
  * instead of X25519MLKEM768 — ties to RFE-10248 (FIPS-compliant hybrid
  * KEM groups).
  */
@@ -51,9 +52,11 @@ function provenance(summary: FipsSummary): string {
     );
   }
   if (summary.source === 'configured') {
+    const silent = summary.totalNodes - summary.reportingNodes;
     return (
-      `MachineConfig sets fips for ${summary.enabledNodes} of ${plural(summary.reportingNodes)}. ` +
-      'Configured value only — deploy the node agent to read the kernel flag on each node.'
+      `MachineConfig sets fips for ${summary.enabledNodes} of ${plural(summary.reportingNodes)}` +
+      (silent > 0 ? ` · config not readable on ${plural(silent)}` : '') +
+      '. Configured value only — deploy the node agent to read the kernel flag on each node.'
     );
   }
   return 'No signal: node agent not deployed and MachineConfig not readable.';
