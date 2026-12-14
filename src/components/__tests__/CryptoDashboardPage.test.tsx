@@ -38,6 +38,18 @@ vi.mock('@/hooks/useTlsProbe', () => ({
   }),
 }));
 
+vi.mock('@/hooks/useFipsStatus', () => ({
+  useFipsStatus: () => ({
+    source: 'none',
+    state: 'unknown',
+    totalNodes: 0,
+    reportingNodes: 0,
+    enabledNodes: 0,
+    mismatchedNodes: [],
+    nodes: [],
+  }),
+}));
+
 import CryptoDashboardPage from '../CryptoDashboardPage';
 
 afterEach(cleanup);

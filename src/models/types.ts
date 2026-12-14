@@ -183,6 +183,60 @@ export interface TlsProbeStatus {
 }
 
 // ---------------------------------------------------------------------------
+// Node FIPS mode (node agents via the tls-prober sidecar, + MachineConfig)
+// ---------------------------------------------------------------------------
+
+/** One node agent's answer, relayed by the sidecar. */
+export interface NodeFipsReport {
+  /** Node the agent runs on; null when the agent could not be reached. */
+  nodeName: string | null;
+  /**
+   * The node kernel's FIPS flag (/proc/sys/crypto/fips_enabled).
+   * Null = unknown (agent unreachable or flag unreadable) — never "off".
+   */
+  fipsEnabled: boolean | null;
+  error: string | null;
+}
+
+/** Sidecar answer for GET /probe/nodes. */
+export interface NodeFipsStatus {
+  /** Agent pods found behind the node-agent Service (0 = not deployed). */
+  agentsFound: number;
+  /** Collection time (epoch seconds). */
+  collected: number;
+  nodes: NodeFipsReport[];
+}
+
+/** FIPS facts for one node, both signals side by side. */
+export interface NodeFipsRow {
+  nodeName: string;
+  /** Observed on the node by its agent; undefined when no agent answered. */
+  observed?: boolean;
+  /** spec.fips of the node's rendered MachineConfig; undefined if unreadable. */
+  configured?: boolean;
+}
+
+/** Cluster-level FIPS rollup shown by the FIPS card. */
+export interface FipsSummary {
+  /**
+   * Which signal the headline is based on: 'observed' (node agents),
+   * 'configured' (MachineConfig only — agents not deployed or silent),
+   * or 'none'.
+   */
+  source: 'observed' | 'configured' | 'none';
+  /** Headline over the nodes covered by `source`. */
+  state: 'enabled' | 'disabled' | 'mixed' | 'unknown';
+  totalNodes: number;
+  /** Nodes covered by `source`. */
+  reportingNodes: number;
+  /** Nodes with FIPS on, per `source`. */
+  enabledNodes: number;
+  /** Nodes where the kernel flag contradicts the MachineConfig. */
+  mismatchedNodes: string[];
+  nodes: NodeFipsRow[];
+}
+
+// ---------------------------------------------------------------------------
 // Aggregate dashboard state
 // ---------------------------------------------------------------------------
 

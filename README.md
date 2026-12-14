@@ -34,6 +34,11 @@ The corresponding product request is filed as
   ML-KEM capability inferred from node OS facts, with reasoning shown
 - **Node policy** — per-node PQ inference (RHCOS ≥ 9.8 / RHEL ≥ 10 ship
   OpenSSL 3.5, whose DEFAULT policy enables ML-KEM hybrid TLS 1.3 groups)
+- **FIPS mode** — the kernel FIPS flag of every node, read on the node by
+  an optional unprivileged node agent (observed), with the rendered
+  MachineConfig's `spec.fips` as the fallback (configured); a node where
+  the two disagree is named. Missing data reads as *not detected*, never
+  as *disabled*
 - **Certificate inventory** — certificates from TLS secrets parsed
   in-browser; signature algorithms mapped from OIDs (FIPS 204 OIDs surface
   as raw dotted strings in most X.509 libraries — handled explicitly)
@@ -63,11 +68,23 @@ For design rationale, detection limits, and the validation history, see
   prober starts a scan by itself if none has ever run, so a stuck client
   cannot leave the view empty; `?refresh=1` requests a forced re-scan.
 
+- **Node FIPS agent** (optional DaemonSet, `deploy/node-agent.yaml`) — the
+  prober image started with `--node-agent`, one pod per node, reporting
+  only that node's `/proc/sys/crypto/fips_enabled`. The flag is not
+  namespaced, so the pod needs no privilege, host mount, host namespace or
+  API token (restricted-v2 SCC). The sidecar finds the agents by resolving
+  their headless Service (no extra RBAC) and asks each over TLS 1.3,
+  verified against the service CA; a NetworkPolicy admits only the
+  dashboard pod. The browser reads the result at
+  `/api/plugins/crypto-dashboard/probe/nodes`.
+
 ```
 console browser ── console proxy ── plugin nginx :9443
                                       └─ /probe/ → tls-prober sidecar :8080
                                                       ├─ lists Services + Routes (own SA: read-only)
-                                                      └─ openssl s_client probes (TLS1.2 / TLS1.3 / ML-KEM)
+                                                      ├─ openssl s_client probes (TLS1.2 / TLS1.3 / ML-KEM)
+                                                      └─ /nodes → node agents :8444 (TLS 1.3, service CA)
+                                                                    └─ kernel FIPS flag of each node
 ```
 
 ## Repository layout
@@ -76,7 +93,7 @@ console browser ── console proxy ── plugin nginx :9443
 src/        Plugin source (React hooks/components, pure utils, models)
 prober/     TLS liveness prober (Python sidecar + Containerfile)
 deploy/     Namespace, Deployment (2 containers), Service, ConfigMap,
-            ConsolePlugin CR, prober RBAC
+            ConsolePlugin CR, prober RBAC, optional node FIPS agent
 docs/       DESIGN.md, SECURITY-REVIEW.md
 scripts/    Detection test driver (runs the real compiled utils)
 tests/      Fixture certificates (throwaway, public .crt files only)
@@ -163,6 +180,13 @@ oc apply -f deploy/deployment.yaml
 oc apply -f deploy/consoleplugin.yaml
 ```
 
+Optionally, to read FIPS mode from each node rather than from
+MachineConfig only (needs a prober image that includes `--node-agent`):
+
+```sh
+oc apply -f deploy/node-agent.yaml
+```
+
 ### Build from source
 
 ```sh
@@ -170,7 +194,8 @@ podman build -t crypto-dashboard:vX.Y.Z .
 podman build -t tls-prober:vX.Y.Z -f prober/Containerfile
 
 # Push to a registry your cluster can reach, then update the two image
-# references in deploy/deployment.yaml to match. Example with the
+# references in deploy/deployment.yaml (and the prober reference in
+# deploy/node-agent.yaml, if used) to match. Example with the
 # cluster's integrated registry:
 oc registry login
 REG=$(oc get route default-route -n openshift-image-registry -o jsonpath='{.spec.host}')
@@ -205,6 +230,11 @@ Highlights (full analysis in
   derived from the Kubernetes API
 - Prober output carries endpoint names, ports, and verdicts — no
   certificate contents or handshake transcripts
+- The node FIPS agent is unprivileged (no host mounts or namespaces, no
+  API token, read-only root filesystem), serves one boolean per node over
+  TLS 1.3, and is reachable only from the dashboard pod; the sidecar
+  accepts an answer only from a pod holding the agents' service-CA
+  certificate and relays only validated fields
 
 ## Related
 

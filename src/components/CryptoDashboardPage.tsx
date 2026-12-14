@@ -23,6 +23,7 @@ import {
 import { DocumentTitle } from '@openshift-console/dynamic-plugin-sdk';
 import { useClusterCryptoConfig } from '@/hooks/useClusterCryptoConfig';
 import { useTlsProbe } from '@/hooks/useTlsProbe';
+import { useFipsStatus } from '@/hooks/useFipsStatus';
 import { summarizeProbe } from '@/utils/tlsProbe';
 import { derivePosture, certCounts } from '@/utils/posture';
 import { deriveRecommendations } from '@/utils/recommendations';
@@ -43,6 +44,7 @@ import './CryptoDashboardPage.css';
 const CryptoDashboardPage: React.FC = () => {
   const state = useClusterCryptoConfig();
   const probe = useTlsProbe();
+  const fips = useFipsStatus();
 
   if (!state.loaded) {
     return (
@@ -134,7 +136,7 @@ const CryptoDashboardPage: React.FC = () => {
             <SignatureCard certificates={state.certificates} />
           </GridItem>
           <GridItem md={6} lg={3}>
-            <FipsCard />
+            <FipsCard summary={fips} />
           </GridItem>
           <GridItem md={6} lg={3}>
             <OperatorsCard observedNamespaces={observedNamespaces} />

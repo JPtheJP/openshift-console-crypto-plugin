@@ -47,6 +47,49 @@ direct connections to cluster nodes.
 | `Node` | `v1` | Node labels / annotations reporting active crypto policy level |
 | `MachineConfig` | `machineconfiguration.openshift.io/v1` | Rendered MC files under `/etc/crypto-policies/` reveal the effective policy (e.g. `DEFAULT`, `FUTURE`, `FIPS`, or a custom sub-policy enabling PQ algorithms) |
 
+#### FIPS mode
+
+Two independent signals, shown side by side and never merged silently:
+
+| Signal | Source | What it tells us |
+|--------|--------|-----------------|
+| **Observed** | `/proc/sys/crypto/fips_enabled` on each node, via the node FIPS agent | The node kernel's own answer. `crypto/fips_enabled` is not namespaced, so an unprivileged pod reads its host's value from its own `/proc` — no host mount, privilege or SCC grant. |
+| **Configured** | `spec.fips` of the rendered `MachineConfig` named by the node's `machineconfiguration.openshift.io/currentConfig` annotation | What the cluster was installed to do. Read in the browser with the viewer's RBAC; only the rendered configs nodes point at are watched, by name. |
+
+Nothing in the cluster API reports the observed state (no Node label or
+annotation, nothing in `MachineConfigNode` status), which is why a node
+agent exists at all.
+
+Collection path: the agent is the prober image run as a DaemonSet with
+`--node-agent`. The sidecar resolves the agents' **headless Service** to
+pod IPs — plain DNS, so the prober's ClusterRole is unchanged and it still
+lists no pods or nodes — and asks each agent over TLS 1.3. It connects to
+the pod IP but verifies the certificate against the Service name (the
+service-CA serving cert's SAN), then relays only validated fields
+(`nodeName`, `fipsEnabled`, `error`) at `GET /probe/nodes`, cached 30 s.
+
+Display rules (`src/utils/fips.ts`):
+
+- Observed wins the headline when at least one agent answered; otherwise
+  the configured value is shown and labelled "(configured)".
+- Unknown is a first-class state. An unreachable agent, an unreadable flag
+  or an unreadable MachineConfig never counts as "disabled"; silent nodes
+  are counted as "not reporting".
+- A node whose kernel flag contradicts its MachineConfig is listed by name.
+
+Limits:
+
+- Hosted control planes have no MachineConfig in the guest cluster: only
+  the observed signal exists there.
+- The live scan still offers only `X25519MLKEM768`. On a FIPS cluster the
+  approved hybrids are `SecP256r1MLKEM768` / `SecP384r1MLKEM1024`, so PQ
+  verdicts there are likely pessimistic until the prober offers those
+  groups when FIPS is detected (follow-up; not validated on a FIPS
+  cluster).
+- The effective crypto policy name (`/etc/crypto-policies/state/current`)
+  is still inferred, not read: that needs a hostPath mount and therefore a
+  custom SCC, deliberately left out of the agent.
+
 ### 3. Certificates in use
 
 | Resource | API Group | What it tells us |
@@ -492,6 +535,16 @@ underlying resources, the aggregated view is a valuable reconnaissance
 target. **Restrict dashboard access to `cluster-admin` or dedicated
 `security-auditor` roles.** The plugin degrades gracefully when the user
 lacks permissions — components simply show as "Unknown."
+
+### Node FIPS agent
+
+The optional agent DaemonSet (`deploy/node-agent.yaml`) has **no RBAC at
+all**: its ServiceAccount exists only so the pods do not run as `default`,
+and token automount is off. It runs under the restricted-v2 SCC with no
+host mounts or namespaces. Collecting from it adds nothing to the prober's
+ClusterRole either (agents are found through DNS). Viewers need `get` on
+`machineconfigs` for the configured fallback; without it the card relies
+on the agents alone.
 
 ### Prober service account
 

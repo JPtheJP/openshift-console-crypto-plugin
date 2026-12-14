@@ -93,6 +93,21 @@ def tls_probe_target_fields():
     return fields
 
 
+def ts_interface_fields(name):
+    """Field names of a flat TypeScript interface in src/models/types.ts
+    (same contract-pin idea as tls_probe_target_fields)."""
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "src", "models", "types.ts",
+    )
+    with open(path) as handle:
+        source = handle.read()
+    match = re.search(r"export interface %s \{(.*?)\n\}" % re.escape(name), source, re.S)
+    if not match:
+        return set()
+    body = re.sub(r"/\*.*?\*/", "", match.group(1), flags=re.S)
+    return set(re.findall(r"^\s*(\w+)\??:", body, re.M))
+
+
 def start_server():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), prober.Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -318,6 +333,59 @@ def main():
             f"result {r['id']!r} keys exactly match the TS TlsProbeTarget fields",
             set(r),
             ts_fields,
+        )
+
+    print("=== /nodes (node FIPS collection) ===")
+    # Collaborators faked: name resolution and the per-agent TLS fetch
+    # (covered unfaked in test_tls_integration.py).
+    real_resolve, real_fetch, real_ctx = (
+        prober.resolve_node_agents, prober.fetch_node_agent, prober.node_agent_client_context,
+    )
+    fetches = {"n": 0}
+
+    def fake_fetch(address, host, ctx):
+        fetches["n"] += 1
+        if address == "10.0.0.3":
+            return {"nodeName": None, "fipsEnabled": None, "error": "agent unreachable"}
+        return {"nodeName": f"node-{address[-1]}", "fipsEnabled": address == "10.0.0.1", "error": None}
+
+    prober.node_agent_client_context = lambda: None
+    prober.fetch_node_agent = fake_fetch
+    try:
+        prober.resolve_node_agents = lambda host: []
+        prober.NODES = prober.NodesState()
+        status, body = get(f"{base}/nodes")
+        check("no agents deployed: 200 with an empty, well-formed answer",
+              (status, body["agentsFound"], body["nodes"]), (200, 0, []))
+
+        prober.resolve_node_agents = lambda host: ["10.0.0.3", "10.0.0.2", "10.0.0.1"]
+        status, body = get(f"{base}/nodes")
+        check("answer is cached within the window (no re-collection)", body["agentsFound"], 0)
+
+        prober.NODES = prober.NodesState()
+        status, body = get(f"{base}/nodes")
+        check("payload keys exactly match the TS NodeFipsStatus interface",
+              set(body), ts_interface_fields("NodeFipsStatus"))
+        check("every agent address was asked once", (body["agentsFound"], fetches["n"]), (3, 3))
+        check("reports sorted by node name, unreachable agents last",
+              [n["nodeName"] for n in body["nodes"]], ["node-1", "node-2", None])
+        check("per-node flags relayed as booleans",
+              [n["fipsEnabled"] for n in body["nodes"]], [True, False, None])
+        for n in body["nodes"]:
+            check(f"node report {n['nodeName']!r} keys exactly match the TS NodeFipsReport fields",
+                  set(n), ts_interface_fields("NodeFipsReport"))
+
+        def boom(host):
+            raise RuntimeError("resolver exploded")
+
+        prober.resolve_node_agents = boom
+        prober.NODES = prober.NodesState()
+        status, body = get(f"{base}/nodes")
+        check("collection failure never 500s the dashboard",
+              (status, body["agentsFound"], body["nodes"]), (200, 0, []))
+    finally:
+        prober.resolve_node_agents, prober.fetch_node_agent, prober.node_agent_client_context = (
+            real_resolve, real_fetch, real_ctx,
         )
 
     print("=== handler basics ===")

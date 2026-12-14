@@ -165,6 +165,90 @@ for (const c of podSpec?.containers ?? []) {
   );
 }
 
+console.log('=== node FIPS agent (must stay unprivileged and unreachable by default) ===');
+
+const agentDocs = docs('deploy/node-agent.yaml');
+const agentSet = agentDocs.find((d) => d && d.kind === 'DaemonSet');
+const agentSa = agentDocs.find((d) => d && d.kind === 'ServiceAccount');
+const agentSvc = agentDocs.find((d) => d && d.kind === 'Service');
+const agentPolicy = agentDocs.find((d) => d && d.kind === 'NetworkPolicy');
+const agentPod = agentSet?.spec?.template?.spec;
+const agentContainer = agentPod?.containers?.[0];
+const agentLabels = agentSet?.spec?.template?.metadata?.labels;
+
+check(
+  'manifest holds exactly SA, DaemonSet, Service, NetworkPolicy (no RBAC, no SCC)',
+  JSON.stringify(agentDocs.filter(Boolean).map((d) => d.kind)) ===
+    JSON.stringify(['ServiceAccount', 'DaemonSet', 'Service', 'NetworkPolicy']),
+);
+check(
+  'agent has no API token (SA and pod both opt out)',
+  agentSa?.automountServiceAccountToken === false &&
+    agentPod?.automountServiceAccountToken === false &&
+    agentPod?.serviceAccountName === agentSa?.metadata?.name,
+);
+check(
+  'agent uses no host namespaces',
+  !agentPod?.hostNetwork && !agentPod?.hostPID && !agentPod?.hostIPC,
+);
+check(
+  'agent mounts nothing from the host (only its serving-cert secret)',
+  agentPod?.volumes?.length === 1 &&
+    typeof agentPod.volumes[0].secret?.secretName === 'string' &&
+    !JSON.stringify(agentPod.volumes).includes('hostPath'),
+);
+check(
+  'agent pod runs as non-root with RuntimeDefault seccomp',
+  agentPod?.securityContext?.runAsNonRoot === true &&
+    agentPod?.securityContext?.seccompProfile?.type === 'RuntimeDefault',
+);
+check(
+  'agent container: single, unprivileged, read-only root, all caps dropped',
+  agentPod?.containers?.length === 1 &&
+    agentContainer?.securityContext?.allowPrivilegeEscalation === false &&
+    agentContainer?.securityContext?.readOnlyRootFilesystem === true &&
+    agentContainer?.securityContext?.capabilities?.drop?.[0] === 'ALL' &&
+    agentContainer?.securityContext?.privileged !== true,
+);
+check(
+  'agent image is the same reference as the tls-prober sidecar (release bumps both)',
+  agentContainer?.image ===
+    podSpec?.containers?.find((c) => c.name === 'tls-prober')?.image,
+  `agent: ${agentContainer?.image}`,
+);
+check(
+  'agent runs the prober in --node-agent mode',
+  JSON.stringify(agentContainer?.command) ===
+    JSON.stringify(['python3', '/opt/prober/prober.py', '--node-agent']),
+);
+check(
+  'agent schedules on every node (tolerates all taints)',
+  JSON.stringify(agentPod?.tolerations) === JSON.stringify([{ operator: 'Exists' }]),
+);
+check(
+  'Service is headless, selects the agents, and requests a service-CA cert',
+  agentSvc?.spec?.clusterIP === 'None' &&
+    JSON.stringify(agentSvc?.spec?.selector) === JSON.stringify(agentLabels) &&
+    agentSvc?.metadata?.annotations?.['service.beta.openshift.io/serving-cert-secret-name'] ===
+      agentPod?.volumes?.[0]?.secret?.secretName,
+);
+check(
+  'NetworkPolicy admits only the dashboard pod, only on the agent port',
+  JSON.stringify(agentPolicy?.spec?.podSelector?.matchLabels) === JSON.stringify(agentLabels) &&
+    JSON.stringify(agentPolicy?.spec?.policyTypes) === JSON.stringify(['Ingress']) &&
+    JSON.stringify(agentPolicy?.spec?.ingress) ===
+      JSON.stringify([
+        {
+          from: [{ podSelector: { matchLabels: { app: 'crypto-dashboard' } } }],
+          ports: [{ protocol: 'TCP', port: 8444 }],
+        },
+      ]),
+);
+check(
+  'dashboard pod template carries the label the NetworkPolicy admits',
+  deployment?.spec?.template?.metadata?.labels?.app === 'crypto-dashboard',
+);
+
 console.log('');
 if (failures) {
   console.error(`${failures} manifest/config check(s) FAILED`);

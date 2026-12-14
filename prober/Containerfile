@@ -7,7 +7,14 @@
 FROM registry.access.redhat.com/ubi9/ubi-minimal@sha256:969c614c9128a36df6652a1b2a4e8cd20f3bb8ee0e95b4a2942389d374e82d74
 
 USER 0
-RUN microdnf install -y python3 openssl && microdnf clean all
+# DEFAULT:PQ puts the ML-KEM hybrid groups in the image's system crypto
+# policy, so the node-agent listener (Python ssl, which follows the system
+# policy) offers them — the same way the frontend's nginx does explicitly.
+# On a FIPS host the container runtime substitutes the FIPS policy
+# back-ends, so this never overrides FIPS.
+RUN microdnf install -y python3 openssl crypto-policies-scripts \
+    && update-crypto-policies --set DEFAULT:PQ \
+    && microdnf clean all
 USER 1001
 
 WORKDIR /opt/prober

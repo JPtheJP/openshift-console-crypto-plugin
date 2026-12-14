@@ -12,6 +12,7 @@ import { cleanup, render, screen } from '@testing-library/react';
 import type {
   CertificateInfo,
   ComponentCryptoStatus,
+  FipsSummary,
   NodeCryptoPolicy,
   TlsProbeStatus,
   TlsProbeTarget,
@@ -48,6 +49,17 @@ const component = (over: Partial<ComponentCryptoStatus> = {}): ComponentCryptoSt
   mlDsaAvailable: false,
   mlDsaEnabled: false,
   pqReadiness: 'unknown',
+  ...over,
+});
+
+const fipsSummary = (over: Partial<FipsSummary> = {}): FipsSummary => ({
+  source: 'none',
+  state: 'unknown',
+  totalNodes: 0,
+  reportingNodes: 0,
+  enabledNodes: 0,
+  mismatchedNodes: [],
+  nodes: [],
   ...over,
 });
 
@@ -165,12 +177,81 @@ describe('status cards', () => {
     expect(screen.getByText(/1 of 2 quantum-safe/)).toBeTruthy();
   });
 
-  it('FipsCard is honest about missing detection and explains the interplay', () => {
-    render(<FipsCard />);
+  it('FipsCard with no signal is honest: not detected, never "disabled"', () => {
+    render(<FipsCard summary={fipsSummary()} />);
     expect(screen.getByText('FIPS mode: not detected')).toBeTruthy();
     expect(screen.getByText(/SecP256r1MLKEM768 \/ SecP384r1MLKEM1024/)).toBeTruthy();
-    expect(screen.getByText(/FIPS detection: coming/)).toBeTruthy();
-    expect(screen.getByText('Needs new API')).toBeTruthy();
+    expect(screen.getByText(/No signal: node agent not deployed/)).toBeTruthy();
+    expect(screen.queryByText(/disabled/)).toBeNull();
+  });
+
+  it('FipsCard observed on every node: enabled, tagged as observed live', () => {
+    render(
+      <FipsCard
+        summary={fipsSummary({
+          source: 'observed',
+          state: 'enabled',
+          totalNodes: 3,
+          reportingNodes: 3,
+          enabledNodes: 3,
+        })}
+      />,
+    );
+    expect(screen.getByText('FIPS mode: enabled')).toBeTruthy();
+    expect(screen.getByText(/Kernel FIPS flag on in 3 of 3 nodes/)).toBeTruthy();
+    expect(screen.getByText('Available today')).toBeTruthy();
+    expect(screen.queryByText(/not reporting/)).toBeNull();
+  });
+
+  it('FipsCard observed disabled counts the nodes that did not report', () => {
+    render(
+      <FipsCard
+        summary={fipsSummary({
+          source: 'observed',
+          state: 'disabled',
+          totalNodes: 3,
+          reportingNodes: 2,
+          enabledNodes: 0,
+        })}
+      />,
+    );
+    expect(screen.getByText('FIPS mode: disabled')).toBeTruthy();
+    expect(screen.getByText(/on in 0 of 2 nodes .* 1 node not reporting/)).toBeTruthy();
+  });
+
+  it('FipsCard configured fallback says so and is tagged derivable', () => {
+    render(
+      <FipsCard
+        summary={fipsSummary({
+          source: 'configured',
+          state: 'enabled',
+          totalNodes: 3,
+          reportingNodes: 3,
+          enabledNodes: 3,
+        })}
+      />,
+    );
+    expect(screen.getByText('FIPS mode: enabled (configured)')).toBeTruthy();
+    expect(screen.getByText(/Configured value only/)).toBeTruthy();
+    expect(screen.getByText('Derivable')).toBeTruthy();
+  });
+
+  it('FipsCard names nodes whose kernel flag contradicts MachineConfig', () => {
+    render(
+      <FipsCard
+        summary={fipsSummary({
+          source: 'observed',
+          state: 'mixed',
+          totalNodes: 3,
+          reportingNodes: 3,
+          enabledNodes: 2,
+          mismatchedNodes: ['worker-1'],
+        })}
+      />,
+    );
+    expect(screen.getByText('FIPS mode: mixed')).toBeTruthy();
+    expect(screen.getByText(/contradicts MachineConfig on 1 node/)).toBeTruthy();
+    expect(screen.getByText('worker-1')).toBeTruthy();
   });
 
   it('OperatorsCard renders the self-report shell with observed namespaces', () => {

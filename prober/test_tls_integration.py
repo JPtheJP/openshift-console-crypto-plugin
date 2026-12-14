@@ -20,6 +20,10 @@ Scenarios:
   6. unroutable address (TEST-NET-3)          -> reason 'filtered'
      (with scenario 4, pins the TCP-preflight classification that
      short-circuits the openssl handshakes for no-answer targets)
+  7. node FIPS agent <-> collector, UNFAKED: the real AgentServer on an
+     ephemeral port with a runtime certificate, read by the real
+     fetch_node_agent. Pins the trust rule (the certificate must match
+     the Service name and chain to the trusted CA) and TLS 1.3-only.
 
 Certificate and key are generated at runtime into a temp directory and
 never written anywhere else. No cluster, no kubernetes API, no network
@@ -30,6 +34,7 @@ Run standalone:  python3 prober/test_tls_integration.py
 """
 
 import importlib.util
+import os
 import socket
 import ssl
 import subprocess
@@ -73,6 +78,30 @@ def make_server_cert(tmpdir):
             "-keyout", key, "-out", cert,
             "-days", "1", "-nodes",
             "-subj", "/CN=localhost-test",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    return cert, key
+
+
+AGENT_HOST = "crypto-dashboard-node-agent.crypto-dashboard.svc"
+
+
+def make_agent_cert(tmpdir, name):
+    """Self-signed cert whose SAN is the agents' Service name — the shape
+    the service CA issues for the headless Service."""
+    key = f"{tmpdir}/{name}-key.pem"
+    cert = f"{tmpdir}/{name}-cert.pem"
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "ec",
+            "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-keyout", key, "-out", cert,
+            "-days", "1", "-nodes",
+            "-subj", f"/CN={AGENT_HOST}",
+            "-addext", f"subjectAltName=DNS:{AGENT_HOST}",
         ],
         check=True,
         capture_output=True,
@@ -301,6 +330,69 @@ def main():
               "NetworkPolicy" in (r.get("error") or ""), True)
         check("unroutable: short-circuited, no handshake attempted",
               (r["tls12Accepted"], r["tls13Accepted"]), (False, False))
+
+        # --- Scenario 7: node FIPS agent <-> collector ------------------
+        print("=== scenario 7: node FIPS agent over TLS (unfaked) ===")
+        agent_cert, agent_key = make_agent_cert(tmpdir, "agent")
+        other_cert, _ = make_agent_cert(tmpdir, "other")
+        flag_file = f"{tmpdir}/fips_enabled"
+        with open(flag_file, "w") as handle:
+            handle.write("1\n")
+
+        real_read = prober.read_fips_flag
+        prober.read_fips_flag = lambda path=flag_file: real_read(path)
+        os.environ["NODE_NAME"] = "worker-7"
+
+        class TestAgentServer(prober.AgentServer):
+            cert_file = agent_cert
+            key_file = agent_key
+
+        agent = TestAgentServer(("127.0.0.1", 0), prober.AgentHandler)
+        agent_port = agent.server_address[1]
+        threading.Thread(target=agent.serve_forever, daemon=True).start()
+
+        def client_ctx(cafile):
+            ctx = ssl.create_default_context(cafile=cafile)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            return ctx
+
+        try:
+            r = prober.fetch_node_agent("127.0.0.1", AGENT_HOST, client_ctx(agent_cert), port=agent_port)
+            check("agent reports node name and enabled flag over TLS", r,
+                  {"nodeName": "worker-7", "fipsEnabled": True, "error": None})
+
+            with open(flag_file, "w") as handle:
+                handle.write("0\n")
+            r = prober.fetch_node_agent("127.0.0.1", AGENT_HOST, client_ctx(agent_cert), port=agent_port)
+            check("flag is read per request (disabled now)", r["fipsEnabled"], False)
+
+            r = prober.fetch_node_agent("127.0.0.1", AGENT_HOST, client_ctx(other_cert), port=agent_port)
+            check("untrusted CA: answer rejected, value unknown",
+                  (r["fipsEnabled"], r["error"]), (None, "agent TLS verification failed"))
+
+            r = prober.fetch_node_agent("127.0.0.1", "impostor.crypto-dashboard.svc",
+                                        client_ctx(agent_cert), port=agent_port)
+            check("certificate for another name: answer rejected",
+                  (r["fipsEnabled"], r["error"]), (None, "agent TLS verification failed"))
+
+            legacy = ssl.create_default_context(cafile=agent_cert)
+            legacy.maximum_version = ssl.TLSVersion.TLSv1_2
+            r = prober.fetch_node_agent("127.0.0.1", AGENT_HOST, legacy, port=agent_port)
+            check("agent refuses TLS 1.2", r["fipsEnabled"], None)
+
+            r = prober.fetch_node_agent("127.0.0.1", AGENT_HOST, client_ctx(agent_cert), port=agent_port)
+            check("agent still serving after the failed handshakes", r["nodeName"], "worker-7")
+
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                closed_port = s.getsockname()[1]
+            r = prober.fetch_node_agent("127.0.0.1", AGENT_HOST, client_ctx(agent_cert), port=closed_port)
+            check("no agent listening: unreachable, value unknown",
+                  (r["fipsEnabled"], r["error"]), (None, "agent unreachable"))
+        finally:
+            agent.shutdown()
+            prober.read_fips_flag = real_read
+            os.environ.pop("NODE_NAME", None)
 
     elapsed = time.time() - started
     print("")
