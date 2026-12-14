@@ -12,7 +12,11 @@
  *
  * Neither signal is required: a failed fetch or a viewer who may not
  * read MachineConfigs degrades to the other signal, and to an honest
- * "unknown" when both are missing. Derivation lives in utils/fips.ts.
+ * "unknown" when both are missing. The observed signal is polled (the
+ * sidecar caches its answer for 30 s) so a transient failure — the
+ * sidecar mid-rollout when the page loads — heals on a later tick
+ * instead of pinning the card to the fallback for the page lifetime.
+ * Derivation lives in utils/fips.ts.
  */
 
 import { useEffect, useMemo, useState } from 'react';
@@ -27,11 +31,14 @@ import { CURRENT_CONFIG_ANNOTATION, summarizeFips } from '@/utils/fips';
 
 const NODES_URL = '/api/plugins/crypto-dashboard/probe/nodes';
 
+/** Matches the sidecar's /nodes cache window. */
+export const NODES_POLL_MS = 30_000;
+
 interface MachineConfigResource extends K8sResourceCommon {
   spec?: { fips?: boolean };
 }
 
-export function useFipsStatus(): FipsSummary {
+export function useFipsStatus(pollMs: number = NODES_POLL_MS): FipsSummary {
   const [nodes] = useK8sWatchResource<K8sResourceCommon[]>({
     groupVersionKind: {
       group: undefined, // core API — no group
@@ -86,7 +93,8 @@ export function useFipsStatus(): FipsSummary {
   const [observed, setObserved] = useState<NodeFipsStatus | null>(null);
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
       try {
         const resp = await fetch(NODES_URL, {
           credentials: 'same-origin',
@@ -94,17 +102,23 @@ export function useFipsStatus(): FipsSummary {
         });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const json = (await resp.json()) as NodeFipsStatus;
+        // A failed later fetch keeps the last good answer; a good answer
+        // replaces whatever came before (including an agent rollout).
         if (!cancelled && Array.isArray(json?.nodes)) setObserved(json);
       } catch {
-        // Older sidecar image or sidecar still starting: fall back to the
-        // configured signal instead of failing the card.
-        if (!cancelled) setObserved(null);
+        // Older sidecar image or sidecar still starting: keep the last
+        // answer (or none) and try again on the next tick — a transient
+        // failure at mount must not pin the card for the page lifetime.
+      } finally {
+        if (!cancelled) timer = setTimeout(poll, pollMs);
       }
-    })();
+    };
+    poll();
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, []);
+  }, [pollMs]);
 
   return useMemo(() => {
     const configFips: Record<string, boolean | undefined> = {};

@@ -121,6 +121,31 @@ describe('useFipsStatus', () => {
     });
   });
 
+  it('transient fetch failure recovers on a later poll, not just at mount', async () => {
+    // Sidecar mid-rollout: first poll 502s, the retry answers. Without
+    // the retry the card would stay on the configured fallback until a
+    // page reload — fetch would have been called exactly once.
+    fetchMock
+      .mockResolvedValueOnce({ ok: false, status: 502 })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            agentsFound: 1,
+            collected: 1,
+            nodes: [{ nodeName: 'master-0', fipsEnabled: true, error: null }],
+          }),
+      });
+    const { result } = renderHook(() => useFipsStatus(10));
+    await waitFor(() => expect(result.current.source).toBe('observed'), {
+      timeout: 2000,
+    });
+    // Without the retry loop the fetch would have run exactly once and
+    // the source would have stayed on 'configured'.
+    expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
   it('nothing readable: none/unknown, never disabled', async () => {
     fetchMock.mockRejectedValue(new Error('down'));
     store.nodes = [];
