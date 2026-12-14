@@ -10,6 +10,9 @@ USER 0
 # DEFAULT:PQ puts the ML-KEM hybrid groups in the image's system crypto
 # policy, so the node-agent listener (Python ssl, which follows the system
 # policy) offers them — the same way the frontend's nginx does explicitly.
+# The scan's s_client probes run in the same image and follow the same
+# policy; what that changes about scan verdicts is documented in
+# docs/DESIGN.md ("Live TLS Liveness Scan").
 # On a FIPS host the container runtime substitutes the FIPS policy
 # back-ends, so this never overrides FIPS.
 RUN microdnf install -y python3 openssl crypto-policies-scripts \

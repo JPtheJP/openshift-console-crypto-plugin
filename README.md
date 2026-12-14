@@ -181,7 +181,9 @@ oc apply -f deploy/consoleplugin.yaml
 ```
 
 Optionally, to read FIPS mode from each node rather than from
-MachineConfig only (needs a prober image that includes `--node-agent`):
+MachineConfig only (needs a prober image that includes `--node-agent`,
+i.e. v0.2.11 or later; older images start the scan server instead and
+every agent stays NotReady):
 
 ```sh
 oc apply -f deploy/node-agent.yaml

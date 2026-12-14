@@ -283,6 +283,19 @@ This is the ground-truth check for "components shipping their own TLS
 code": such endpoints may accept TLS 1.2 even on a TLS 1.3-default
 cluster, and no configuration view can tell you that.
 
+Scan semantics under the prober's `DEFAULT:PQ` policy: the prober image
+sets its system crypto policy to `DEFAULT:PQ` (`prober/Containerfile`)
+so the node agent's Python TLS listener offers the ML-KEM hybrid group —
+Python `ssl` follows the system policy. The scan probes run in the same
+image, and the generic TLS 1.3 checks invoke `s_client` without a
+`-groups` flag, so on RHEL's OpenSSL they offer the hybrid groups
+implicitly too: a server that negotiates `X25519MLKEM768` during the
+plain TLS 1.3 probe shows the group on its row, and a server that only
+completes handshakes with a hybrid group passes the generic check
+instead of failing it. This is deliberate — the scan reports what a
+current, PQ-capable client actually negotiates — but verdicts can differ
+from a prober image without the PQ policy.
+
 ---
 
 ## Component Breakdown
