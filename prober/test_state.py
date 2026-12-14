@@ -383,6 +383,44 @@ def main():
         status, body = get(f"{base}/nodes")
         check("collection failure never 500s the dashboard",
               (status, body["agentsFound"], body["nodes"]), (200, 0, []))
+
+        # Refreshes are single-flight: requests arriving while a slow
+        # fan-out runs serve the previous cached answer instead of
+        # queueing behind it (worst case ceil(agents/16) x 3 s).
+        prober.resolve_node_agents = lambda host: ["10.0.0.1"]
+        prober.fetch_node_agent = lambda address, host, ctx: {
+            "nodeName": "node-1", "fipsEnabled": True, "error": None}
+        prober.NODES = prober.NodesState()
+        get(f"{base}/nodes")  # prime the cache
+
+        fanout_started = threading.Event()
+
+        def slow_fetch(address, host, ctx):
+            fanout_started.set()
+            time.sleep(1.5)
+            return {"nodeName": "node-1", "fipsEnabled": False, "error": None}
+
+        prober.fetch_node_agent = slow_fetch
+        prober.NODES.collected = 0.0  # force the next request to refresh
+
+        refreshed = {}
+
+        def refresh():
+            refreshed["status"], refreshed["body"] = get(f"{base}/nodes")
+
+        worker = threading.Thread(target=refresh)
+        worker.start()
+        if not fanout_started.wait(5):
+            check("refresh request started collecting", False)
+        status, body = get(f"{base}/nodes")
+        check("stale answer served while a refresh is in flight",
+              [n["fipsEnabled"] for n in body["nodes"]], [True])
+        worker.join(10)
+        check("the refreshing request got the fresh answer",
+              [n["fipsEnabled"] for n in refreshed["body"]["nodes"]], [False])
+        status, body = get(f"{base}/nodes")
+        check("subsequent requests see the refreshed cache",
+              [n["fipsEnabled"] for n in body["nodes"]], [False])
     finally:
         prober.resolve_node_agents, prober.fetch_node_agent, prober.node_agent_client_context = (
             real_resolve, real_fetch, real_ctx,

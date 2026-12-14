@@ -618,9 +618,10 @@ def fetch_node_agent(address, host, ctx, port=NODE_AGENT_PORT):
 
 class NodesState:
     def __init__(self):
-        self.lock = threading.Lock()
+        self.cond = threading.Condition()
         self.payload = None
         self.collected = 0.0
+        self.collecting = False
 
 
 NODES = NodesState()
@@ -642,18 +643,44 @@ def collect_nodes():
     }
 
 
+def collect_nodes_safe():
+    """collect_nodes(), but a failure degrades to an empty answer
+    instead of a 500 on the dashboard."""
+    try:
+        return collect_nodes()
+    except Exception as exc:  # noqa: BLE001 — never 500 the dashboard
+        sys.stderr.write(f"[prober] node collection failed: {type(exc).__name__}: {exc}\n")
+        return {"agentsFound": 0, "collected": time.time(), "nodes": []}
+
+
 def nodes_payload():
-    """Per-node FIPS mode, cached for NODES_CACHE_S. Collection is
-    serialized under the lock so concurrent dashboard loads share one
-    fan-out instead of each starting their own."""
-    with NODES.lock:
-        if NODES.payload is None or time.time() - NODES.collected >= NODES_CACHE_S:
-            try:
-                NODES.payload = collect_nodes()
-            except Exception as exc:  # noqa: BLE001 — never 500 the dashboard
-                sys.stderr.write(f"[prober] node collection failed: {type(exc).__name__}: {exc}\n")
-                NODES.payload = {"agentsFound": 0, "collected": time.time(), "nodes": []}
-            NODES.collected = time.time()
+    """Per-node FIPS mode, cached for NODES_CACHE_S.
+
+    A refresh is single-flight: one request performs the fan-out while
+    concurrent requests serve the previous answer instead of queueing
+    behind it — against stalled agents a fan-out can block for
+    ceil(N / NODE_AGENT_CONCURRENCY) x NODE_AGENT_TIMEOUT_S, which is
+    long enough to run out a proxy's read timeout. Only the very first
+    request (no cached answer yet) waits for a running collection.
+    """
+    with NODES.cond:
+        while NODES.collecting and NODES.payload is None:
+            NODES.cond.wait()
+        fresh = NODES.payload is not None and time.time() - NODES.collected < NODES_CACHE_S
+        if fresh or NODES.collecting:
+            return NODES.payload
+        NODES.collecting = True
+    payload = None
+    try:
+        payload = collect_nodes_safe()
+    finally:
+        with NODES.cond:
+            if payload is not None:
+                NODES.payload = payload
+                NODES.collected = time.time()
+            NODES.collecting = False
+            NODES.cond.notify_all()
+    with NODES.cond:
         return NODES.payload
 
 
