@@ -45,6 +45,13 @@ The corresponding product request is filed as
 - **Live TLS liveness scan** — ground truth from an in-cluster prober
   sidecar: per-endpoint handshakes (TLS 1.2 / TLS 1.3 / X25519MLKEM768),
   verdicts like *Accepts TLS 1.2*, worst-first ordering, on-demand rescan
+- **OpenStack (RHOSO) cryptography** — only on clusters that host Red Hat
+  OpenStack Services on OpenShift, and only with the optional reader role:
+  every TCP port of every Service in the control plane namespace is probed
+  (API, AMQPS, Galera behind STARTTLS, OVN — ports the cluster-wide scan
+  does not select), with the negotiated cipher, key-exchange group and
+  served certificate, plaintext ports reported as such, next to the TLS
+  settings of the control plane and its cert-manager certificates
 
 For design rationale, detection limits, and the validation history, see
 [docs/DESIGN.md](docs/DESIGN.md) and
@@ -93,7 +100,8 @@ console browser ── console proxy ── plugin nginx :9443
 src/        Plugin source (React hooks/components, pure utils, models)
 prober/     TLS liveness prober (Python sidecar + Containerfile)
 deploy/     Namespace, Deployment (2 containers), Service, ConfigMap,
-            ConsolePlugin CR, prober RBAC, optional node FIPS agent
+            ConsolePlugin CR, prober RBAC, optional node FIPS agent,
+            optional RHOSO reader role
 docs/       DESIGN.md, SECURITY-REVIEW.md
 scripts/    Detection test driver (runs the real compiled utils)
 tests/      Fixture certificates (throwaway, public .crt files only)
@@ -189,6 +197,14 @@ every agent stays NotReady):
 oc apply -f deploy/node-agent.yaml
 ```
 
+Optionally, on a cluster that hosts an OpenStack (RHOSO) control plane,
+to get the OpenStack tab (read access to the OpenStack control plane and
+node set resources and to cert-manager Certificates — no Secrets):
+
+```sh
+oc apply -f deploy/rhoso-rbac.yaml
+```
+
 ### Build from source
 
 ```sh
@@ -232,6 +248,10 @@ Highlights (full analysis in
   derived from the Kubernetes API
 - Prober output carries endpoint names, ports, and verdicts — no
   certificate contents or handshake transcripts
+- The OpenStack tab needs an optional, separate, read-only role (three
+  custom-resource types, no Secrets); its scan targets come from the
+  Kubernetes API like every other target, and the default install's
+  rights do not change
 - The node FIPS agent is unprivileged (no host mounts or namespaces, no
   API token, read-only root filesystem), serves one boolean per node over
   TLS 1.3, and is reachable only from the dashboard pod; the sidecar

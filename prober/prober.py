@@ -21,6 +21,10 @@ Endpoints (behind the plugin's nginx at /probe/):
   GET /results        current scan status + results (JSON)
   GET /results?refresh=1  start a fresh scan if none is running
   GET /nodes          per-node FIPS mode, collected from the node agents
+  GET /rhoso          RHOSO (OpenStack on OpenShift) crypto view; reports
+                      present=false when no OpenStackControlPlane exists
+  GET /rhoso/refresh  same, and start a fresh RHOSO scan (path form: the
+                      console plugin proxy of some releases drops queries)
 
 Node-agent mode (python3 prober.py --node-agent) is the same file run as a
 DaemonSet: it reports the kernel FIPS flag of the node it runs on and
@@ -32,6 +36,7 @@ Self-test (no network):  python3 prober.py --selftest
 import http.server
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -544,6 +549,548 @@ def results_payload():
 
 
 # ---------------------------------------------------------------------------
+# RHOSO (Red Hat OpenStack Services on OpenShift)
+# ---------------------------------------------------------------------------
+#
+# The generic scan above selects ports that LOOK like TLS (443, 8443, names
+# containing "https"/"tls"). OpenStack services do not follow that
+# convention: Keystone is 5000, AMQPS 5671, Galera 3306 behind STARTTLS,
+# the OVN databases 6641/6642 ... so on a cluster hosting RHOSO almost none
+# of the control plane is graded. This section is a second, RHOSO-only
+# scan:
+#
+#   - present only when an OpenStackControlPlane exists (the page hides the
+#     whole section otherwise; a cluster without the CRD answers 404 and
+#     that is "not present", not an error)
+#   - probes EVERY TCP port of EVERY Service in the control plane's
+#     namespace, so plaintext ports are reported instead of skipped
+#   - records what was negotiated (cipher, key-exchange group) and the
+#     served leaf certificate (key, signature, issuer, expiry)
+#   - reads the TLS-everywhere settings from the control plane and
+#     dataplane CRs and the cert-manager Certificate objects
+#
+# Targets still come only from the Kubernetes API. No Secret is read.
+
+RHOSO_CP_PATH = "/apis/core.openstack.org/v1beta1/openstackcontrolplanes"
+RHOSO_NODESET_PATH = "/apis/dataplane.openstack.org/v1beta1/openstackdataplanenodesets"
+MAX_RHOSO_TARGETS = 300
+MAX_RHOSO_CERTIFICATES = 500
+# Seconds the presence/config answer is reused between dashboard polls.
+RHOSO_INVENTORY_CACHE_S = 60
+
+# Service-name prefix -> component, first match wins (longest first where
+# prefixes overlap). Galera's Services are literally named "openstack" /
+# "openstack-<cell>", so that prefix is the fallback for the namespace.
+RHOSO_COMPONENTS = (
+    ("keystone", "Keystone"),
+    ("nova", "Nova"),
+    ("neutron", "Neutron"),
+    ("cinder", "Cinder"),
+    ("glance", "Glance"),
+    ("placement", "Placement"),
+    ("barbican", "Barbican"),
+    ("horizon", "Horizon"),
+    ("swift", "Swift"),
+    ("heat", "Heat"),
+    ("ironic", "Ironic"),
+    ("octavia", "Octavia"),
+    ("designate", "Designate"),
+    ("manila", "Manila"),
+    ("aodh", "Telemetry"),
+    ("ceilometer", "Telemetry"),
+    ("kube-state-metrics", "Telemetry"),
+    ("metric-storage", "Telemetry"),
+    ("prometheus", "Telemetry"),
+    ("alertmanager", "Telemetry"),
+    ("rabbitmq", "RabbitMQ"),
+    ("ovsdbserver", "OVN"),
+    ("ovn", "OVN"),
+    ("memcached", "Memcached"),
+    ("dnsmasq", "DNS"),
+    ("openstack", "Galera"),
+)
+
+# Port -> (role, protocol label, openssl -starttls mode or None).
+RHOSO_PORT_ROLES = {
+    3306: ("database", "MySQL", "mysql"),
+    4567: ("replication", "Galera replication", None),
+    5671: ("messaging", "AMQPS", None),
+    5672: ("messaging", "AMQP", None),
+    15671: ("management", "RabbitMQ management", None),
+    15691: ("metrics", "RabbitMQ metrics", None),
+    4369: ("clustering", "Erlang port mapper", None),
+    25672: ("clustering", "Erlang distribution", None),
+    6641: ("database", "OVN northbound DB", None),
+    6642: ("database", "OVN southbound DB", None),
+    6643: ("replication", "OVN northbound raft", None),
+    6644: ("replication", "OVN southbound raft", None),
+    11211: ("cache", "memcached", None),
+    11212: ("cache", "memcached TLS", None),
+    1981: ("metrics", "metrics", None),
+    3000: ("metrics", "Ceilometer exporter", None),
+    53: ("dns", "DNS over TCP", None),
+    443: ("dashboard", "HTTPS", None),
+    6080: ("console", "noVNC proxy", None),
+}
+
+# Ports a component listens on that its Service does not declare, keyed by
+# Service-name suffix. Galera's group replication runs pod-to-pod on 4567.
+RHOSO_EXTRA_PORTS = (("-galera", 4567),)
+
+
+def rhoso_component(service_name):
+    """Component a Service belongs to, from its name (pure)."""
+    name = (service_name or "").lower()
+    for prefix, component in RHOSO_COMPONENTS:
+        if name.startswith(prefix):
+            return component
+    return "Other"
+
+
+def rhoso_port_role(port, port_name=""):
+    """(role, protocol label, starttls mode) for a Service port (pure)."""
+    if port in RHOSO_PORT_ROLES:
+        return RHOSO_PORT_ROLES[port]
+    name = (port_name or "").lower()
+    if "metrics" in name or "telemetry" in name:
+        return ("metrics", "metrics", None)
+    return ("api", "HTTP API", None)
+
+
+def rhoso_service_targets(services, namespace):
+    """Probe targets for the Services of one RHOSO namespace (pure).
+
+    Every TCP port is a target — the point of this scan is to observe the
+    plaintext ports too, not to guess which ones speak TLS.
+    """
+    targets = []
+    for svc in services or []:
+        name = (svc.get("metadata") or {}).get("name", "")
+        if not name:
+            continue
+        dns = f"{name}.{namespace}.svc"
+        ports = []
+        for p in (svc.get("spec") or {}).get("ports") or []:
+            if (p.get("protocol") or "TCP") != "TCP":
+                continue
+            if isinstance(p.get("port"), int):
+                ports.append((p["port"], p.get("name") or "", True))
+        declared = {p[0] for p in ports}
+        for suffix, extra in RHOSO_EXTRA_PORTS:
+            if name.endswith(suffix) and extra not in declared:
+                ports.append((extra, "", False))
+        for port, port_name, in_service in sorted(set(ports)):
+            role, protocol, starttls = rhoso_port_role(port, port_name)
+            targets.append(
+                {
+                    "id": f"rhoso/{namespace}/{name}:{port}",
+                    "namespace": namespace,
+                    "name": name,
+                    "host": dns,
+                    "sni": dns,
+                    "port": port,
+                    "component": rhoso_component(name),
+                    "role": role,
+                    "protocol": protocol,
+                    "starttls": starttls,
+                    "declared": in_service,
+                }
+            )
+    targets.sort(key=lambda t: (t["component"], t["id"]))
+    return targets
+
+
+_RE_CIPHER = re.compile(r"^New, (TLSv[0-9.]+), Cipher is (\S+)", re.M)
+_RE_TEMP_KEY = re.compile(r"^(?:Peer|Server) Temp Key: (.+)$", re.M)
+_RE_SIG_TYPE = re.compile(r"^Peer signature type: (\S+)", re.M)
+_RE_PKEY = re.compile(r"^\s*a:PKEY: ([^;]+); sigalg: (\S+)", re.M)
+_RE_VALIDITY = re.compile(r"^\s*v:NotBefore: [^;]+; NotAfter: (.+)$", re.M)
+_RE_ISSUER = re.compile(r"^issuer=(.*)$", re.M)
+
+
+def parse_handshake_details(output):
+    """What a COMPLETED full-mode s_client handshake negotiated, and the
+    leaf certificate the server presented (pure).
+
+    s_client prints the chain leaf-first, so the first PKEY / validity
+    line is the leaf's. Every field is None when absent; nothing here is
+    evidence of success on its own — callers gate on s_client_accepted.
+    """
+    text = output or ""
+    details = {
+        "cipher": None,
+        "keyExchange": None,
+        "signatureType": None,
+        "certKey": None,
+        "certSignature": None,
+        "certNotAfter": None,
+        "certIssuer": None,
+    }
+    m = _RE_CIPHER.search(text)
+    if m and m.group(2) != "(NONE)":
+        details["cipher"] = m.group(2)
+    group = parse_negotiated_group(text)
+    m = _RE_TEMP_KEY.search(text)
+    if group and group != "<NULL>":
+        details["keyExchange"] = group
+    elif m:
+        details["keyExchange"] = m.group(1).split(",")[0].strip()
+    m = _RE_SIG_TYPE.search(text)
+    if m:
+        details["signatureType"] = m.group(1)
+    m = _RE_PKEY.search(text)
+    if m:
+        details["certKey"] = (
+            m.group(1).replace("(bit)", "").replace(",", "").strip()
+        )
+        details["certSignature"] = m.group(2)
+    m = _RE_VALIDITY.search(text)
+    if m:
+        try:
+            details["certNotAfter"] = ssl.cert_time_to_seconds(m.group(1).strip())
+        except ValueError:
+            pass
+    m = _RE_ISSUER.search(text)
+    if m and m.group(1).strip():
+        details["certIssuer"] = m.group(1).strip()[:200]
+    return details
+
+
+def rhoso_verdict(tls12_accepted, tls13_accepted, pq_group):
+    """Verdict for a target whose TCP port ANSWERED (pure).
+
+    Same vocabulary as the generic scan, except that an open port which
+    completes no TLS handshake is 'not-tls' whatever the failure looked
+    like: here every port is probed, so 'the port is open and does not
+    speak TLS' is the finding, not a parsing edge case.
+    """
+    if not tls12_accepted and not tls13_accepted:
+        return "not-tls"
+    return probe_verdict(tls12_accepted, tls13_accepted, pq_group)
+
+
+def rhoso_probe_target(target):
+    """Probe one RHOSO target: versions, negotiated parameters, leaf cert."""
+    result = {k: v for k, v in target.items() if k not in ("sni", "starttls")}
+    result.update(
+        {
+            "verdict": "unreachable",
+            "unreachableReason": None,
+            "tls12Accepted": False,
+            "tls13Accepted": False,
+            "tls12Cipher": None,
+            "tls13Cipher": None,
+            "keyExchange": None,
+            "negotiatedGroup": None,
+            "certKey": None,
+            "certSignature": None,
+            "certNotAfter": None,
+            "certIssuer": None,
+            "error": None,
+        }
+    )
+    host, port, sni = target["host"], target["port"], target["sni"]
+
+    result["unreachableReason"] = tcp_unreachable_reason(host, port)
+    if result["unreachableReason"]:
+        result["error"] = unreachable_error(result["unreachableReason"])
+        return result
+
+    starttls = ["-starttls", target["starttls"]] if target.get("starttls") else []
+    out12 = _run_s_client(host, port, sni, ["-tls1_2"] + starttls, brief=False)
+    out13 = _run_s_client(host, port, sni, ["-tls1_3"] + starttls, brief=False)
+    t12 = s_client_accepted(out12)
+    t13 = s_client_accepted(out13)
+    d12 = parse_handshake_details((out12 or b"").decode(errors="replace")) if t12 else {}
+    d13 = parse_handshake_details((out13 or b"").decode(errors="replace")) if t13 else {}
+
+    pq_group = None
+    if t13 and openssl_has_ml_kem():
+        outg = _run_s_client(
+            host, port, sni, ["-groups", ML_KEM_GROUP] + starttls, brief=False
+        )
+        pq_group = group_from_output((outg or b"").decode(errors="replace"))
+
+    best = d13 or d12
+    result["verdict"] = rhoso_verdict(t12, t13, pq_group is not None)
+    result["tls12Accepted"] = t12
+    result["tls13Accepted"] = t13
+    result["tls12Cipher"] = d12.get("cipher")
+    result["tls13Cipher"] = d13.get("cipher")
+    result["keyExchange"] = best.get("keyExchange")
+    result["negotiatedGroup"] = pq_group
+    for key in ("certKey", "certSignature", "certNotAfter", "certIssuer"):
+        result[key] = best.get(key)
+    return result
+
+
+def _condition_true(obj, cond_type="Ready"):
+    for cond in (obj.get("status") or {}).get("conditions") or []:
+        if cond.get("type") == cond_type:
+            return cond.get("status") == "True"
+    return None
+
+
+def rhoso_control_plane_summary(cp):
+    """TLS-everywhere facts of one OpenStackControlPlane (pure)."""
+    meta = cp.get("metadata") or {}
+    spec = cp.get("spec") or {}
+    status = cp.get("status") or {}
+    tls = spec.get("tls") or {}
+    ingress = tls.get("ingress") or {}
+    pod_level = tls.get("podLevel") or {}
+    services = sorted(
+        key
+        for key, value in spec.items()
+        if isinstance(value, dict) and value.get("enabled") is True
+    )
+    cas = []
+    for ca in ((status.get("tls") or {}).get("caList") or [])[:20]:
+        if isinstance(ca, dict) and isinstance(ca.get("name"), str):
+            cas.append({"name": ca["name"][:253], "expires": ca.get("expires")})
+    return {
+        "namespace": meta.get("namespace", ""),
+        "name": meta.get("name", ""),
+        "ready": _condition_true(cp),
+        "version": status.get("deployedVersion"),
+        # Both default to enabled in the operator when the block is absent
+        # from the CR; only an explicit value is reported, None otherwise.
+        "ingressTls": ingress.get("enabled"),
+        "podLevelTls": pod_level.get("enabled"),
+        "enabledServices": services,
+        "certificateAuthorities": cas,
+    }
+
+
+def rhoso_nodeset_summary(nodeset):
+    """Dataplane TLS facts of one OpenStackDataPlaneNodeSet (pure)."""
+    meta = nodeset.get("metadata") or {}
+    spec = nodeset.get("spec") or {}
+    return {
+        "namespace": meta.get("namespace", ""),
+        "name": meta.get("name", ""),
+        "ready": _condition_true(nodeset),
+        "tlsEnabled": spec.get("tlsEnabled"),
+        "nodeCount": len(spec.get("nodes") or {}),
+    }
+
+
+def rhoso_certificate_summary(cert):
+    """One cert-manager Certificate, reduced to its crypto facts (pure)."""
+    meta = cert.get("metadata") or {}
+    spec = cert.get("spec") or {}
+    status = cert.get("status") or {}
+    key = spec.get("privateKey") or {}
+    # cert-manager's documented defaults when privateKey is not set.
+    algorithm = key.get("algorithm") or "RSA"
+    size = key.get("size")
+    if size is None:
+        size = {"RSA": 2048, "ECDSA": 256}.get(algorithm)
+    return {
+        "namespace": meta.get("namespace", ""),
+        "name": meta.get("name", ""),
+        "issuer": (spec.get("issuerRef") or {}).get("name"),
+        "isCA": bool(spec.get("isCA")),
+        "keyAlgorithm": algorithm,
+        "keySize": size,
+        "keyDefaulted": "algorithm" not in key and "size" not in key,
+        "duration": spec.get("duration"),
+        "notAfter": status.get("notAfter"),
+        "ready": _condition_true(cert),
+    }
+
+
+def _k8s_list(path):
+    """(items, state) for a list call: state is 'ok', 'absent' (the API or
+    resource does not exist — 404), 'denied' (401/403) or 'error'."""
+    import urllib.error
+
+    try:
+        return k8s_get(path).get("items") or [], "ok"
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return [], "absent"
+        if exc.code in (401, 403):
+            return [], "denied"
+        sys.stderr.write(f"[prober] rhoso: {path}: HTTP {exc.code}\n")
+        return [], "error"
+    except Exception as exc:  # noqa: BLE001 — degrade, never 500 the dashboard
+        sys.stderr.write(f"[prober] rhoso: {path}: {type(exc).__name__}: {exc}\n")
+        return [], "error"
+
+
+def rhoso_presence(control_planes, state):
+    """Tri-state presence (pure): True / False, or None when the listing
+    could not be answered — unknown must never read as 'not installed'."""
+    if state == "ok":
+        return len(control_planes) > 0
+    if state == "absent":
+        return False
+    return None
+
+
+def collect_rhoso_inventory():
+    """Presence + configuration facts. Cheap (a few list calls); no probes."""
+    cps, state = _k8s_list(RHOSO_CP_PATH)
+    present = rhoso_presence(cps, state)
+    inventory = {
+        "present": present,
+        "detection": state,
+        "controlPlanes": [],
+        "nodeSets": [],
+        "certificates": [],
+        "certificatesState": "absent",
+        "collected": time.time(),
+    }
+    if not present:
+        return inventory
+    inventory["controlPlanes"] = [rhoso_control_plane_summary(cp) for cp in cps]
+    namespaces = sorted({cp["namespace"] for cp in inventory["controlPlanes"] if cp["namespace"]})
+
+    nodesets, _ = _k8s_list(RHOSO_NODESET_PATH)
+    inventory["nodeSets"] = [rhoso_nodeset_summary(n) for n in nodesets]
+
+    certs = []
+    cert_state = "ok"
+    for ns in namespaces:
+        items, st = _k8s_list(f"/apis/cert-manager.io/v1/namespaces/{ns}/certificates")
+        if st != "ok":
+            cert_state = st
+        certs.extend(rhoso_certificate_summary(c) for c in items)
+    certs.sort(key=lambda c: (c["namespace"], c["name"]))
+    inventory["certificates"] = certs[:MAX_RHOSO_CERTIFICATES]
+    inventory["certificatesState"] = cert_state
+    return inventory
+
+
+class RhosoState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.inventory = None
+        self.inventory_at = 0.0
+        self.running = False
+        self.rerun_requested = False
+        self.target_count = 0
+        self.results = []
+        self.error = None
+        self.started = None
+        self.finished = None
+
+
+RHOSO = RhosoState()
+
+
+def rhoso_inventory(force=False):
+    """Cached inventory; refreshed at most every RHOSO_INVENTORY_CACHE_S."""
+    with RHOSO.lock:
+        fresh = (
+            RHOSO.inventory is not None
+            and time.time() - RHOSO.inventory_at < RHOSO_INVENTORY_CACHE_S
+        )
+        if fresh and not force:
+            return RHOSO.inventory
+    inventory = collect_rhoso_inventory()
+    with RHOSO.lock:
+        RHOSO.inventory = inventory
+        RHOSO.inventory_at = time.time()
+    return inventory
+
+
+def build_rhoso_targets(inventory):
+    targets = []
+    for ns in sorted({cp["namespace"] for cp in inventory["controlPlanes"] if cp["namespace"]}):
+        services = k8s_get(f"/api/v1/namespaces/{ns}/services").get("items") or []
+        targets.extend(rhoso_service_targets(services, ns))
+    return targets[:MAX_RHOSO_TARGETS]
+
+
+def run_rhoso_scan():
+    with RHOSO.lock:
+        if RHOSO.running:
+            return
+        RHOSO.running = True
+        RHOSO.error = None
+        RHOSO.started = time.time()
+        RHOSO.finished = None
+    try:
+        inventory = rhoso_inventory(force=True)
+        targets = build_rhoso_targets(inventory) if inventory["present"] else []
+        with RHOSO.lock:
+            RHOSO.target_count = len(targets)
+        with ThreadPoolExecutor(max_workers=SCAN_CONCURRENCY) as pool:
+            results = list(pool.map(rhoso_probe_target, targets))
+        with RHOSO.lock:
+            RHOSO.results = results
+            RHOSO.finished = time.time()
+    except Exception as exc:  # noqa: BLE001 — report any scan failure to clients
+        sys.stderr.write(f"[prober] rhoso scan failed: {type(exc).__name__}: {exc}\n")
+        with RHOSO.lock:
+            RHOSO.error = classify_scan_error(exc)
+            RHOSO.finished = time.time()
+    finally:
+        rerun = False
+        with RHOSO.lock:
+            RHOSO.running = False
+            if RHOSO.rerun_requested:
+                RHOSO.rerun_requested = False
+                rerun = True
+        if rerun:
+            threading.Thread(target=run_rhoso_scan, daemon=True).start()
+
+
+def rhoso_should_start(refresh, never_scanned, running, finished_age):
+    """(start, chain) decision for a /rhoso request (pure) — the same
+    rules as /results: self-start once, honour refresh outside the
+    cooldown, chain one rescan behind a running scan."""
+    if refresh:
+        if running:
+            return False, True
+        if never_scanned or (finished_age is not None and finished_age >= MIN_RESCAN_COOLDOWN_S):
+            return True, False
+        return False, False
+    return never_scanned, False
+
+
+def rhoso_payload(refresh=False):
+    inventory = rhoso_inventory()
+    if not inventory["present"]:
+        # Nothing to scan and nothing to show: the page hides the section.
+        return {
+            "present": inventory["present"],
+            "detection": inventory["detection"],
+        }
+    with RHOSO.lock:
+        never_scanned = RHOSO.finished is None and not RHOSO.running
+        age = None if RHOSO.finished is None else time.time() - RHOSO.finished
+        start, chain = rhoso_should_start(refresh, never_scanned, RHOSO.running, age)
+        if chain:
+            RHOSO.rerun_requested = True
+    if start:
+        threading.Thread(target=run_rhoso_scan, daemon=True).start()
+        time.sleep(0.2)  # let the scan flip the status flag
+    with RHOSO.lock:
+        scan = {
+            "status": "running" if RHOSO.running else ("complete" if RHOSO.finished else "idle"),
+            "started": RHOSO.started,
+            "finished": RHOSO.finished,
+            "error": RHOSO.error,
+            "targetCount": RHOSO.target_count,
+            "pendingRerun": RHOSO.rerun_requested,
+            "openssl": STATE.openssl,
+            "results": RHOSO.results,
+        }
+    return {
+        "present": True,
+        "detection": inventory["detection"],
+        "controlPlanes": inventory["controlPlanes"],
+        "nodeSets": inventory["nodeSets"],
+        "certificates": inventory["certificates"],
+        "certificatesState": inventory["certificatesState"],
+        "scan": scan,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Node FIPS: collector (runs in the sidecar)
 # ---------------------------------------------------------------------------
 #
@@ -834,6 +1381,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(200, results_payload())
         elif path == "/nodes":
             self._json(200, nodes_payload())
+        elif path in ("/rhoso", "/rhoso/refresh"):
+            refresh = path.endswith("/refresh") or "refresh=1" in query
+            self._json(200, rhoso_payload(refresh=refresh))
         else:
             self._json(404, {"error": "not found"})
 
@@ -991,6 +1541,110 @@ def selftest():
           http_response_body(b"HTTP/1.0 200 OK\r\nA: b\r\n\r\n{}"), b"{}")
     check("non-200 -> None", http_response_body(b"HTTP/1.0 404 Not Found\r\n\r\n{}"), None)
     check("truncated response -> None", http_response_body(b"HTTP/1.0 200 OK\r\n"), None)
+
+    print("=== RHOSO: component, role and target selection ===")
+    check("keystone service -> Keystone", rhoso_component("keystone-internal"), "Keystone")
+    check("galera service named 'openstack' -> Galera", rhoso_component("openstack-cell1"), "Galera")
+    check("ovsdbserver -> OVN", rhoso_component("ovsdbserver-nb-0"), "OVN")
+    check("unknown service -> Other", rhoso_component("something-else"), "Other")
+    check("3306 is MySQL behind STARTTLS", rhoso_port_role(3306), ("database", "MySQL", "mysql"))
+    check("unlisted port defaults to an API", rhoso_port_role(8774, "nova-internal"),
+          ("api", "HTTP API", None))
+    check("port named metrics -> metrics", rhoso_port_role(8080, "http-metrics")[0], "metrics")
+    svc_targets = rhoso_service_targets(
+        [
+            {"metadata": {"name": "keystone-internal"},
+             "spec": {"ports": [{"name": "keystone-internal", "port": 5000}]}},
+            {"metadata": {"name": "dnsmasq-dns"},
+             "spec": {"ports": [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}]}},
+            {"metadata": {"name": "openstack-galera"},
+             "spec": {"ports": [{"name": "mysql", "port": 3306}]}},
+        ],
+        "openstack",
+    )
+    check("every TCP port is a target, UDP skipped, galera gains 4567",
+          [(t["name"], t["port"]) for t in svc_targets],
+          [("dnsmasq-dns", 53), ("openstack-galera", 3306), ("openstack-galera", 4567),
+           ("keystone-internal", 5000)])
+    check("undeclared extra port is marked",
+          [t["declared"] for t in svc_targets if t["port"] == 4567], [False])
+    check("target host is the in-cluster DNS name",
+          svc_targets[-1]["host"], "keystone-internal.openstack.svc")
+    check("mysql target carries the starttls mode",
+          [t["starttls"] for t in svc_targets if t["port"] == 3306], ["mysql"])
+
+    print("=== RHOSO: handshake detail parsing ===")
+    full12 = (
+        "Certificate chain\n"
+        " 0 s:\n   i:CN=rootca-internal\n"
+        "   a:PKEY: RSA, 2048 (bit); sigalg: sha384WithRSAEncryption\n"
+        "   v:NotBefore: Nov 27 15:40:03 2025 GMT; NotAfter: Nov 26 15:40:03 2030 GMT\n"
+        " 1 s:CN=rootca-internal\n   i:CN=rootca-internal\n"
+        "   a:PKEY: RSA, 3072 (bit); sigalg: sha256WithRSAEncryption\n"
+        "   v:NotBefore: Nov 27 15:38:34 2025 GMT; NotAfter: Nov 25 15:38:34 2035 GMT\n"
+        "subject=\nissuer=CN=rootca-internal\n"
+        "Peer signature type: rsa_pss_rsae_sha256\n"
+        "Peer Temp Key: X25519, 253 bits\n"
+        "New, TLSv1.2, Cipher is ECDHE-RSA-AES256-GCM-SHA384\n"
+    )
+    d = parse_handshake_details(full12)
+    check("cipher", d["cipher"], "ECDHE-RSA-AES256-GCM-SHA384")
+    check("key exchange from temp key", d["keyExchange"], "X25519")
+    check("leaf key, not the CA's", d["certKey"], "RSA 2048")
+    check("leaf signature", d["certSignature"], "sha384WithRSAEncryption")
+    check("leaf expiry as epoch", d["certNotAfter"],
+          ssl.cert_time_to_seconds("Nov 26 15:40:03 2030 GMT"))
+    check("issuer", d["certIssuer"], "CN=rootca-internal")
+    check("negotiated group line wins over temp key",
+          parse_handshake_details(
+              "Negotiated TLS1.3 group: X25519MLKEM768\nPeer Temp Key: X25519, 253 bits\n"
+          )["keyExchange"], "X25519MLKEM768")
+    check("failed handshake -> no cipher",
+          parse_handshake_details("New, (NONE), Cipher is (NONE)\n")["cipher"], None)
+    check("empty output -> all None",
+          set(parse_handshake_details(None).values()), {None})
+
+    print("=== RHOSO: verdicts, presence, config summaries ===")
+    check("open port, no handshake -> not-tls", rhoso_verdict(False, False, None), "not-tls")
+    check("both versions -> legacy-tls12", rhoso_verdict(True, True, True), "legacy-tls12")
+    check("1.3 + ML-KEM only -> pq-ready", rhoso_verdict(False, True, True), "pq-ready")
+    check("control plane listed -> present", rhoso_presence([{}], "ok"), True)
+    check("CRD installed, no control plane -> not present", rhoso_presence([], "ok"), False)
+    check("CRD missing (404) -> not present", rhoso_presence([], "absent"), False)
+    check("RBAC denied -> unknown, never 'not present'", rhoso_presence([], "denied"), None)
+    cp = rhoso_control_plane_summary({
+        "metadata": {"namespace": "openstack", "name": "cp"},
+        "spec": {"tls": {"ingress": {"enabled": True}, "podLevel": {"enabled": False}},
+                 "keystone": {"enabled": True}, "heat": {"enabled": False}, "secret": "x"},
+        "status": {"deployedVersion": "18.0.1",
+                   "conditions": [{"type": "Ready", "status": "True"}],
+                   "tls": {"caList": [{"name": "rootca-internal", "expires": "2035-01-01T00:00:00Z"}]}},
+    })
+    check("control plane TLS flags", (cp["ingressTls"], cp["podLevelTls"]), (True, False))
+    check("only enabled services listed", cp["enabledServices"], ["keystone"])
+    check("control plane ready + CA list", (cp["ready"], cp["certificateAuthorities"][0]["name"]),
+          (True, "rootca-internal"))
+    check("absent tls block -> None, not False",
+          rhoso_control_plane_summary({})["podLevelTls"], None)
+    check("nodeset summary",
+          rhoso_nodeset_summary({"metadata": {"name": "edpm"},
+                                 "spec": {"tlsEnabled": True, "nodes": {"a": {}, "b": {}}}}),
+          {"namespace": "", "name": "edpm", "ready": None, "tlsEnabled": True, "nodeCount": 2})
+    cert = rhoso_certificate_summary({"metadata": {"name": "c"},
+                                      "spec": {"issuerRef": {"name": "rootca-internal"}},
+                                      "status": {"notAfter": "2030-11-26T15:40:03Z"}})
+    check("certificate without privateKey -> cert-manager default RSA 2048, flagged",
+          (cert["keyAlgorithm"], cert["keySize"], cert["keyDefaulted"]), ("RSA", 2048, True))
+    check("explicit key is kept",
+          rhoso_certificate_summary({"spec": {"privateKey": {"algorithm": "ECDSA", "size": 384}}})["keySize"],
+          384)
+
+    print("=== RHOSO: scan start rules ===")
+    check("first plain GET self-starts", rhoso_should_start(False, True, False, None), (True, False))
+    check("plain GET after a scan does not rescan", rhoso_should_start(False, False, False, 999), (False, False))
+    check("refresh after cooldown starts", rhoso_should_start(True, False, False, 60), (True, False))
+    check("refresh inside cooldown ignored", rhoso_should_start(True, False, False, 5), (False, False))
+    check("refresh while running chains", rhoso_should_start(True, False, True, None), (False, True))
 
     print("")
     if failures:

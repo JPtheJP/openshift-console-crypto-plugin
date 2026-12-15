@@ -258,6 +258,10 @@ tab a spinner while a scan runs, so progress is visible from the other
 tab. Panels mount on first selection and stay mounted; the hooks live in
 the page, so polling does not depend on which tab is open.
 
+On a cluster that hosts an OpenStack (RHOSO) control plane a third tab,
+**OpenStack (RHOSO) Cryptography**, is added after the two; it is absent
+— not greyed out — everywhere else, and while presence is unknown.
+
 #### Certificate Inventory
 
 Lists TLS secrets with parsed certificate metadata:
@@ -308,6 +312,51 @@ current, PQ-capable client actually negotiates — but verdicts can differ
 from a prober image without the PQ policy.
 
 ---
+
+#### OpenStack (RHOSO) Cryptography
+
+Shown only when the prober finds an `OpenStackControlPlane`. The generic
+scan selects ports that *look* like TLS (443, 8443, names containing
+"https"/"tls"). OpenStack services do not follow that convention —
+Keystone is 5000, AMQPS 5671, Galera 3306 behind STARTTLS, the OVN
+databases 6641/6642 — so on a cluster hosting RHOSO almost none of the
+control plane is graded. The tab is a second, RHOSO-only scan:
+
+- **Presence is tri-state.** Control planes listed → present; the CRD
+  does not exist (404) → not present; the listing was denied or failed →
+  unknown, which is never rendered as "not installed" — the tab is simply
+  absent. Without `deploy/rhoso-rbac.yaml` the listing is denied, so the
+  feature is opt-in and costs a default install one denied list call a
+  minute while the page is open.
+- **Every TCP port of every Service** in the control plane's namespace is
+  a target, so plaintext ports are *reported* (verdict "No TLS") instead
+  of skipped. MySQL ports are probed through STARTTLS. Galera's
+  replication port (4567) is not declared by its Service and is added
+  explicitly, marked "not declared by the Service".
+- **Per port:** TLS 1.2 / TLS 1.3 acceptance, the negotiated cipher and
+  key-exchange group, and the served leaf certificate's key, signature,
+  issuer and expiry — parsed from `openssl s_client` output; no
+  certificate contents leave the prober.
+- **Configured, next to observed:** the control plane's public-endpoint
+  and service-to-service TLS switches and its certificate authorities,
+  the dataplane node sets' TLS switch (configured value only — compute
+  nodes are not probed), and a summary of the cert-manager Certificates.
+- **Findings** are derived in the browser (`src/utils/rhoso.ts`): a TLS
+  switch that is off in a custom resource, plaintext service ports
+  (metrics and DNS ports separately), weak TLS 1.2 ciphers, TLS 1.2
+  acceptance, no ML-KEM anywhere, certificates near expiry, classical
+  signatures, and a standing note that dataplane nodes are not probed.
+
+Service names are mapped to components (Identity, Compute, Messaging …)
+by name prefix, and ports to a purpose by number; both tables are in
+`prober/prober.py` and reflect RHOSO 18.0. An unknown Service lands in
+"Other" and is still probed.
+
+The scan uses the generic scan's limits: same concurrency, per-probe
+timeout and rescan cooldown, at most 300 targets, one scan at a time. A
+refresh during a scan chains one rescan behind it; one inside the
+cooldown starts nothing.
+The rescan trigger is a path (`/rhoso/refresh`), not a query string.
 
 ## Component Breakdown
 
@@ -569,6 +618,15 @@ host mounts or namespaces. Collecting from it adds nothing to the prober's
 ClusterRole either (agents are found through DNS). Viewers need `get` on
 `machineconfigs` for the configured fallback; without it the card relies
 on the agents alone.
+
+### OpenStack (RHOSO) reader
+
+The optional `deploy/rhoso-rbac.yaml` binds a second read-only ClusterRole
+to the prober's ServiceAccount: `get`/`list` on `openstackcontrolplanes`,
+`openstackdataplanenodesets` and cert-manager `certificates`. No Secrets,
+no core-group resources; the Services of the control plane namespace are
+already covered by the prober's own role. Viewers need nothing extra —
+the browser reads the tab from the prober, not from the API.
 
 ### Prober service account
 

@@ -8,7 +8,8 @@
  * route-termination badges + ACS boundary note, and the certificate
  * inventory with algorithm distribution + expiry warnings — are tabs
  * under the node crypto policy, so the recommendations stay within reach
- * instead of below two long tables. Every panel carries a data-source
+ * instead of below two long tables. Clusters that host an OpenStack
+ * (RHOSO) control plane get a third tab for it. Every panel carries a data-source
  * tag and the legend at the top explains the palette.
  */
 
@@ -30,6 +31,7 @@ import { DocumentTitle } from '@openshift-console/dynamic-plugin-sdk';
 import { useClusterCryptoConfig } from '@/hooks/useClusterCryptoConfig';
 import { useTlsProbe } from '@/hooks/useTlsProbe';
 import { useFipsStatus } from '@/hooks/useFipsStatus';
+import { useRhoso } from '@/hooks/useRhoso';
 import { summarizeProbe } from '@/utils/tlsProbe';
 import { derivePosture, certCounts } from '@/utils/posture';
 import { deriveRecommendations } from '@/utils/recommendations';
@@ -44,6 +46,7 @@ import { CryptoPolicySection } from './CryptoPolicy/CryptoPolicySection';
 import { CertificateInventory } from './Certificates/CertificateInventory';
 import { LiveProbeSection } from './LiveProbe/LiveProbeSection';
 import { Recommendations } from './Recommendations/Recommendations';
+import { RhosoSection } from './Rhoso/RhosoSection';
 
 import './CryptoDashboardPage.css';
 
@@ -76,13 +79,14 @@ const TabLabel: React.FC<{
   </TabTitleText>
 );
 
-type DetailTab = 'live' | 'certificates';
+type DetailTab = 'live' | 'certificates' | 'rhoso';
 
 const CryptoDashboardPage: React.FC = () => {
-  const [activeTab, setActiveTab] = React.useState<DetailTab>('live');
+  const [selectedTab, setSelectedTab] = React.useState<DetailTab>('live');
   const state = useClusterCryptoConfig();
   const probe = useTlsProbe();
   const fips = useFipsStatus();
+  const rhoso = useRhoso();
 
   if (!state.loaded) {
     return (
@@ -121,6 +125,13 @@ const CryptoDashboardPage: React.FC = () => {
     : null;
 
   const recommendations = deriveRecommendations(state, probeSummary);
+
+  // The OpenStack tab exists only while a control plane is present; if it
+  // goes away while the tab is selected, fall back to the live scan.
+  const rhosoData = rhoso.present && rhoso.data ? rhoso.data : null;
+  const rhosoPorts = rhosoData?.scan?.results?.length ?? 0;
+  const activeTab: DetailTab =
+    selectedTab === 'rhoso' && !rhosoData ? 'live' : selectedTab;
 
   return (
     // No <Page> wrapper: the console host already renders the Page chrome
@@ -210,7 +221,7 @@ const CryptoDashboardPage: React.FC = () => {
       <PageSection>
         <Tabs
           activeKey={activeTab}
-          onSelect={(_event, key) => setActiveTab(key as DetailTab)}
+          onSelect={(_event, key) => setSelectedTab(key as DetailTab)}
           aria-label="Cryptography detail views"
           mountOnEnter
         >
@@ -253,6 +264,29 @@ const CryptoDashboardPage: React.FC = () => {
               />
             </div>
           </Tab>
+          {/* OpenStack (RHOSO) — only on clusters that host a control plane */}
+          {rhosoData && (
+            <Tab
+              eventKey="rhoso"
+              title={
+                <TabLabel
+                  text="OpenStack (RHOSO) Cryptography"
+                  count={rhosoPorts > 0 ? rhosoPorts : null}
+                  countLabel="ports probed"
+                  busy={rhoso.scanning}
+                />
+              }
+            >
+              <div className="crypto-dashboard__tab-body">
+                <RhosoSection
+                  data={rhosoData}
+                  scanning={rhoso.scanning}
+                  error={rhoso.error}
+                  rescan={rhoso.rescan}
+                />
+              </div>
+            </Tab>
+          )}
         </Tabs>
       </PageSection>
 

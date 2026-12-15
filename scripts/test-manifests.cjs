@@ -130,6 +130,53 @@ check(
 );
 check('ServiceAccount name', sa?.metadata?.name === 'crypto-dashboard-prober');
 
+console.log('=== optional RHOSO reader (read-only custom resources, never Secrets) ===');
+
+const rhosoDocs = docs('deploy/rhoso-rbac.yaml');
+const rhosoRole = rhosoDocs.find((d) => d && d.kind === 'ClusterRole');
+const rhosoBinding = rhosoDocs.find((d) => d && d.kind === 'ClusterRoleBinding');
+
+check(
+  'manifest holds exactly a ClusterRole and its binding',
+  JSON.stringify(rhosoDocs.filter(Boolean).map((d) => d.kind)) ===
+    JSON.stringify(['ClusterRole', 'ClusterRoleBinding']),
+);
+check(
+  'rules are exactly control planes, node sets and cert-manager certificates, get/list',
+  JSON.stringify(rhosoRole?.rules) ===
+    JSON.stringify([
+      { apiGroups: ['core.openstack.org'], resources: ['openstackcontrolplanes'], verbs: ['get', 'list'] },
+      { apiGroups: ['dataplane.openstack.org'], resources: ['openstackdataplanenodesets'], verbs: ['get', 'list'] },
+      { apiGroups: ['cert-manager.io'], resources: ['certificates'], verbs: ['get', 'list'] },
+    ]),
+  `actual rules: ${JSON.stringify(rhosoRole?.rules)}`,
+);
+check(
+  'no core-group resources, no secrets/pods, no wildcards, no write verbs (invariant)',
+  (rhosoRole?.rules ?? []).every(
+    (r) =>
+      !r.apiGroups.includes('') &&
+      !r.apiGroups.includes('*') &&
+      !r.resources.includes('*') &&
+      r.verbs.every((v) => v === 'get' || v === 'list'),
+  ) &&
+    JSON.stringify(rhosoRole?.rules).indexOf('secrets') === -1 &&
+    JSON.stringify(rhosoRole?.rules).indexOf('pods') === -1,
+);
+check(
+  'binding points at the reader role and only at the prober ServiceAccount',
+  rhosoBinding?.roleRef?.name === rhosoRole?.metadata?.name &&
+    rhosoBinding?.subjects?.length === 1 &&
+    rhosoBinding.subjects[0].kind === 'ServiceAccount' &&
+    rhosoBinding.subjects[0].name === 'crypto-dashboard-prober' &&
+    rhosoBinding.subjects[0].namespace === 'crypto-dashboard',
+);
+check(
+  'the default prober role is untouched by the RHOSO tab',
+  JSON.stringify(role?.rules).indexOf('openstack') === -1 &&
+    JSON.stringify(role?.rules).indexOf('cert-manager') === -1,
+);
+
 console.log('=== deployment pod security posture ===');
 
 const deployDocs = docs('deploy/deployment.yaml');

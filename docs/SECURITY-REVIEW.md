@@ -194,6 +194,44 @@ hardening option in DESIGN.md).
 
 ---
 
+### 8. OpenStack (RHOSO) Scan — LOW RISK (opt-in, same controls as #7)
+
+**Finding:** On clusters hosting an OpenStack control plane the prober
+runs a second scan that widens what #7 touches in two ways: it reads
+three more resource types, and it probes ports the generic scan would
+never select — every TCP port of every Service in the control plane's
+namespace, including plaintext ones.
+
+**Mitigations:**
+- **Opt-in rights.** The extra read access is a separate manifest
+  (`deploy/rhoso-rbac.yaml`); a default install keeps services + routes
+  only, and the manifest test suite pins both roles. The role is
+  `get`/`list` on OpenStack control planes, dataplane node sets and
+  cert-manager Certificates — no Secrets, no core-group resources, no
+  write verbs.
+- **Still no user-supplied targets.** Namespaces come from the control
+  plane objects, hosts and ports from the Services in them; the request
+  is `GET /rhoso` or `GET /rhoso/refresh` with no parameters.
+- **Same budget as #7.** Shared concurrency, per-probe timeout and
+  rescan cooldown; at most 300 targets; one scan at a time; a refresh
+  during a scan chains one rescan behind it, and one inside the cooldown
+  starts nothing.
+- **Probing plaintext ports is a TLS ClientHello, nothing more.** A
+  non-TLS listener (memcached, DNS over TCP, a metrics port) receives a
+  few hundred bytes it does not understand and closes or ignores them;
+  no application protocol is spoken except the MySQL STARTTLS preamble
+  `openssl s_client` implements. Such ports are reported as "No TLS".
+- **Output minimization.** Per port: name, port, verdict, cipher and
+  group names, and the leaf certificate's key type, signature algorithm,
+  issuer and expiry. No certificate bodies, no handshake transcripts.
+
+**Residual risk:** as in #7, any signed-in console user can read the
+result — here an inventory of the OpenStack control plane's Services,
+which ports are unencrypted, and certificate expiry dates. The same
+admin-only option applies.
+
+---
+
 ## Summary
 
 | # | Finding | Severity | Status |
@@ -205,6 +243,7 @@ hardening option in DESIGN.md).
 | 5 | RBAC scope | Info | By design — no elevation |
 | 6 | Serving infrastructure | Low | Hardened — TLS 1.3-only (tightened after the prober flagged our own nginx accepting TLS 1.2), CSP headers |
 | 7 | TLS prober backend | Medium | Mitigated — enumerated targets only, session-gated, bounded; loopback bind enforced + scan cooldown in v0.2.5 (round-two review) |
+| 8 | OpenStack (RHOSO) scan | Low | Opt-in — separate read-only role, API-enumerated targets, shares the prober's scan budget |
 
 **Overall assessment:** The plugin's security posture is appropriate for an
 MVP console plugin. The views are read-only and configured-data-driven,

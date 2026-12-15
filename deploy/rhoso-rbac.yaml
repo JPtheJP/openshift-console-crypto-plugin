@@ -1,0 +1,45 @@
+# Optional: read access the TLS prober needs for the OpenStack (RHOSO) tab.
+# Apply only on clusters that host Red Hat OpenStack Services on OpenShift:
+#
+#   oc apply -f deploy/rhoso-rbac.yaml
+#
+# Without it the prober's control-plane lookup is denied, presence stays
+# unknown, and the dashboard shows no OpenStack tab — the same as on a
+# cluster without RHOSO.
+#
+# Read-only, and deliberately NO Secrets: presence and the TLS settings
+# come from the OpenStack custom resources, certificate facts from the
+# cert-manager Certificate objects (spec + status only), and everything
+# else is observed by handshake. Kept apart from rbac.yaml so the default
+# install stays at services + routes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: crypto-dashboard-rhoso-reader
+  labels:
+    app: crypto-dashboard
+rules:
+  - apiGroups: ["core.openstack.org"]
+    resources: ["openstackcontrolplanes"]
+    verbs: ["get", "list"]
+  - apiGroups: ["dataplane.openstack.org"]
+    resources: ["openstackdataplanenodesets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: crypto-dashboard-rhoso-reader
+  labels:
+    app: crypto-dashboard
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: crypto-dashboard-rhoso-reader
+subjects:
+  - kind: ServiceAccount
+    name: crypto-dashboard-prober
+    namespace: crypto-dashboard

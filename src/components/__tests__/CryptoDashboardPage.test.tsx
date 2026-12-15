@@ -56,6 +56,21 @@ vi.mock('@/hooks/useFipsStatus', () => ({
   }),
 }));
 
+const rhosoState: { present: boolean; data: unknown } = {
+  present: false,
+  data: null,
+};
+
+vi.mock('@/hooks/useRhoso', () => ({
+  useRhoso: () => ({
+    data: rhosoState.data,
+    present: rhosoState.present,
+    scanning: false,
+    error: undefined,
+    rescan: vi.fn(),
+  }),
+}));
+
 import CryptoDashboardPage from '../CryptoDashboardPage';
 
 afterEach(cleanup);
@@ -152,6 +167,50 @@ describe('CryptoDashboardPage', () => {
     ).toBeTruthy();
     probeState.data = null;
     probeState.scanning = false;
+  });
+
+  it('shows no OpenStack tab on a cluster without RHOSO', () => {
+    rhosoState.present = false;
+    rhosoState.data = { present: false, detection: 'absent' };
+    render(<CryptoDashboardPage />);
+
+    expect(screen.getAllByRole('tab').length).toBe(2);
+    expect(screen.queryByText(/OpenStack \(RHOSO\) Cryptography/)).toBeNull();
+  });
+
+  it('shows no OpenStack tab while presence is unknown', () => {
+    rhosoState.present = false;
+    rhosoState.data = null;
+    render(<CryptoDashboardPage />);
+
+    expect(screen.queryByText(/OpenStack \(RHOSO\) Cryptography/)).toBeNull();
+  });
+
+  it('adds the OpenStack tab, last, when a control plane is present', () => {
+    rhosoState.present = true;
+    rhosoState.data = {
+      present: true,
+      detection: 'ok',
+      controlPlanes: [],
+      nodeSets: [],
+      certificates: [],
+      certificatesState: 'ok',
+      scan: { status: 'idle', targetCount: 0, openssl: 'OpenSSL', results: [] },
+    };
+    render(<CryptoDashboardPage />);
+
+    const tabs = screen.getAllByRole('tab');
+    expect(tabs.map((x) => (x.textContent ?? '').trim())).toEqual([
+      'Live TLS Liveness Scan',
+      'Certificate Inventory 0certificates',
+      'OpenStack (RHOSO) Cryptography',
+    ]);
+    // The section mounts when its tab is opened.
+    expect(screen.queryByText(/No OpenStack scan results yet/)).toBeNull();
+    fireEvent.click(tabs[2]);
+    expect(screen.getByText(/No OpenStack scan results yet/)).toBeTruthy();
+    rhosoState.present = false;
+    rhosoState.data = null;
   });
 
   it('shows the loading state before the cluster data arrives', () => {
